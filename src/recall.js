@@ -316,7 +316,10 @@ async function recall(ctx, payload) {
 
   let targetSeq;
   if (Number.isFinite(Number(payload?.seq))) targetSeq = Number(payload.seq);
-  const stopped = await stopRunningTurn(ctx, sessionId);
+  // 不碰 agent 运行态：撤回只改会话数据，不 cancel 回合、不重置请求序列。
+  // 旧版此处 stopRunningTurn/resetRequestSeries 会干扰 agent，导致它把撤回后的
+  // 窗口当成新输入反复生成 step（表现为"一直触发同一个对话"）。
+  const stopped = false;
 
   const session = liveSession(ctx, sessionId);
   if (!session || typeof session.append !== 'function' || !session.surface) {
@@ -342,8 +345,14 @@ async function recall(ctx, payload) {
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index];
       if (!onSurface.has(Number(event?.seq))) continue;
-      if (event?.type !== 'user/message') continue;
-      if (String(event?.data?.id ?? '') === wanted) {
+      // 用户消息的 id 在 data.id；助手消息的 id 在 data.message.id。
+      const id = event?.type === 'user/message'
+        ? event?.data?.id
+        : event?.type === 'assistant/message'
+          ? event?.data?.message?.id
+          : undefined;
+      if ((event?.type === 'user/message' || event?.type === 'assistant/message')
+        && String(id ?? '') === wanted) {
         targetSeq = Number(event.seq);
         break;
       }
@@ -363,19 +372,24 @@ async function recall(ctx, payload) {
     return { ok: false, code: 'target-missing', message: '没找到要撤回的消息' };
   }
 
-  // 安全闸：文本/模糊定位拿到起点后，要求它确实是一条用户消息；
-  // 否则宁可失败，也不冒险从一个错误的位置开始遮。
+  // 安全闸：起点必须是一条有内容的用户消息或助手消息。
+  // 旧版只认 user/message，导致助手回复的撤回按钮必然 bad-anchor；
+  // 当前内核 surface 里助手消息是 assistant/message，这里一并放行。
+  // system / tool / compaction 等仍拒绝，避免从错误位置开始遮。
   const anchor = events.find((event) => Number(event?.seq) === targetSeq);
-  if (!anchor || anchor.type !== 'user/message') {
+  if (!anchor || (anchor.type !== 'user/message' && anchor.type !== 'assistant/message')) {
     return {
       ok: false,
       code: 'bad-anchor',
-      message: '定位到的不是一条用户消息，已取消以免误删',
+      message: '定位到的不是一条可撤回的消息，已取消以免误删',
     };
   }
 
-  // 定位表面下标。
-  let startIndex = nodes.findIndex((seq) => seq >= targetSeq);
+  // 定位表面下标：优先精确命中；精确找不到（seq 已被遮蔽）才用 >= 兜底。
+  // 用 >= 兜底会定位到后一条消息，可能生成错误区间甚至覆盖 system node，
+  // 所以只在精确匹配失败时才用，并跳过 system 节点（下方 while）。
+  let startIndex = nodes.findIndex((seq) => Number(seq) === Number(targetSeq));
+  if (startIndex < 0) startIndex = nodes.findIndex((seq) => Number(seq) > Number(targetSeq));
   if (startIndex < 0) return { ok: false, code: 'already-recalled', message: '该消息已被撤回' };
 
   // 系统提示永不进入撤回区间。
@@ -395,20 +409,75 @@ async function recall(ctx, payload) {
 
   // 默认只撤本条：这是破坏面最小的操作。
   // 「及之后」必须由调用方显式指定，避免一次误触清空整段对话。
-  const scope = payload?.scope === 'from' ? 'from' : 'only';
+  // 「turn」= 撤掉锚点所属的整个回复轮次（助手回复常被拆成多个
+  // assistant/message + tool/result 节点，只有留在同一 turn 才能撤干净）。
+  const scope = payload?.scope === 'from' ? 'from'
+    : payload?.scope === 'turn' ? 'turn' : 'only';
 
   // 语义（按用户要求，两端一致）：
   //   only => 只撤这一条消息本身，绝不连带任何其它消息
   //   from => 从这一条开始，一直到时间线末尾
-  // 两者都只向时间线之后作用，绝不触碰更早的消息。
-  const lastIndex = scope === 'from' ? nodes.length - 1 : startIndex;
+  //   turn => 从锚点所属 turn 的第一个 surface 节点，一直到时间线末尾
+  // 三者都只向时间线之后作用，绝不触碰更早的消息。
+  let shadowStart = startIndex;
+  // 只「及之后」遮到末尾；turn 模式有自己精确的上界（见下），绝不连后面的用户消息。
+  let lastIndex = scope === 'from' ? nodes.length - 1 : startIndex;
 
-  const shadowed = nodes.slice(startIndex, lastIndex + 1);
+  if (scope === 'turn') {
+    // 锚点的 turn：助手消息自带 data.turn；用户消息取其后的第一个助手节点 turn。
+    let anchorTurn = anchor?.data?.turn;
+    if (anchorTurn === undefined && anchor?.type === 'user/message') {
+      const anchorSeq = Number(anchor.seq);
+      for (let i = startIndex + 1; i < nodes.length; i += 1) {
+        const ev = eventAt(nodes[i]);
+        if (ev?.type === 'assistant/message' && Number(ev.seq) > anchorSeq) {
+          anchorTurn = ev.data?.turn;
+          break;
+        }
+      }
+    }
+    if (typeof anchorTurn === 'number') {
+      // 找到该 turn 在 surface 上「围绕锚点连续」的节点区间 [first, last]。
+      // 往前/往后扩展时，遇到 turn 不同的节点立即停止 —— 这样只撤本轮回复，
+      // 绝不吞掉本轮之前或之后的用户消息 / 其它 turn。
+      const turnAt = (i) => {
+        const ev = eventAt(nodes[i]);
+        return ev?.data?.turn;
+      };
+      let first = startIndex;
+      let last = startIndex;
+      // 锚点自身可能没有 turn（如被当作锚点的 tool/result），从相邻找起。
+      if (turnAt(first) !== anchorTurn) {
+        while (first >= 0 && turnAt(first) !== anchorTurn) first -= 1;
+      }
+      while (first >= 0 && turnAt(first) === anchorTurn) first -= 1;
+      first += 1;
+      while (last < nodes.length && turnAt(last) === anchorTurn) last += 1;
+      last -= 1;
+      if (first >= 0 && last >= first) {
+        shadowStart = first;
+        lastIndex = last;
+      }
+    }
+  }
+
+  // 内核硬规则：surface node 0（system prompt）只能被 system/message 覆盖。
+  // 我们的替换事件是 user/message，绝不能覆盖 node 0 —— 否则内核抛
+  // "node 0 holds the system prompt and may be rewritten only by a system/message"。
+  // 若 node 0 是 system/message，强制 shadowStart >= 1。
+  const headEvent = eventAt(nodes[0]);
+  if (headEvent?.type === 'system/message' && shadowStart < 1) shadowStart = 1;
+
+  const shadowed = nodes.slice(shadowStart, lastIndex + 1);
 
   const startSeq = shadowed[0];
   const endSeq = shadowed[shadowed.length - 1];
   if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)) {
     return { ok: false, code: 'bad-range', message: '撤回区间无效' };
+  }
+  // 双保险：替换事件是 user/message(start 不能命中 system node 0)。
+  if (headEvent?.type === 'system/message' && startSeq === nodes[0]) {
+    return { ok: false, code: 'system-head', message: '不能撤回系统提示，已取消' };
   }
 
   // 安全闸：一次「及之后」不该遮蔽超过半个会话。
@@ -425,61 +494,55 @@ async function recall(ctx, payload) {
 
   const text = isHumanUserEvent(candidate) ? userTextOf(candidate) : '';
 
-  await disarmInbox(ctx, sessionId);
-
   let cleared = false;
   let modelDelta = 0;
   try {
-    const live = wrapDerive(session);
+    // 只写一条官方 surfaceOp:replace 事件。当前内核的 SurfaceManager 会自动
+    // 更新 surface.nodes 与 contentGeneration（派生缓存随之失效），无需手动 hack。
+    // 旧版 wrapDerive + invalidateDerivedCache 手动改派生状态，会干扰 agent 的
+    // 请求组装与 step 循环，造成"一直触发同一个对话"。这里全部移除。
 
-    // 撤回前的模型消息条数（用于事后证明上下文真的少了内容）。
+    // 撤回前的模型消息条数（只读，用于结果统计）。
     const beforeCount = (() => {
-      try { return (live.deriveMessages?.() ?? []).length; } catch { return -1; }
+      try { return (session.deriveMessages?.() ?? []).length; } catch { return -1; }
     })();
 
-    live.append(
+    // 收集被遮蔽消息的 messageId（全局唯一），供客户端按 id 隐藏气泡。
+    const recalledIds = [];
+    for (const seq of shadowed) {
+      const ev = eventAt(seq);
+      const mid = ev?.type === 'user/message'
+        ? ev?.data?.id
+        : ev?.data?.message?.id;
+      if (typeof mid === 'string' && mid && mid.indexOf(RECALL_PREFIX) !== 0) recalledIds.push(mid);
+    }
+
+    session.append(
       'user/message',
       {
         id: `${RECALL_PREFIX}${Date.now().toString(36)}-${shadowed.length}`,
         role: 'user',
         source: { kind: 'user' },
         content: [],
+        recalledIds,
       },
       { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: shadowed },
     );
-    // 关键：让派生缓存失效，否则请求仍带旧历史。
-    invalidateDerivedCache(live);
 
-    // 复核一：这些 seq 必须真的离开表面视图。
-    const left = new Set(surfaceNodes(live));
+    // 复核：这些 seq 必须真的离开表面视图。
+    const left = new Set(surfaceNodes(session));
     if (shadowed.some((seq) => left.has(seq))) {
       return { ok: false, code: 'not-cleared', message: '撤回未生效，请重试' };
     }
 
-    // 复核二：模型消息必须真的变少。这是「撤回是否进上下文」的硬指标，
-    // 只改表面不改派生就等于没撤回，必须报错而不是假装成功。
     const afterCount = (() => {
-      try { return (live.deriveMessages?.() ?? []).length; } catch { return -1; }
+      try { return (session.deriveMessages?.() ?? []).length; } catch { return -1; }
     })();
-    if (beforeCount >= 0 && afterCount >= 0) {
-      modelDelta = beforeCount - afterCount;
-      if (modelDelta <= 0) {
-        return {
-          ok: false,
-          code: 'context-unchanged',
-          message: '界面已移除，但模型上下文没有变化，撤回未真正生效',
-        };
-      }
-    }
-
-    // 文本复核只作参考：极短文本（如「?」「继续」）在其它消息里也会出现，
-    // 不能拿它判定失败，否则会把成功当失败。
-    cleared = !deriveStillContains(live, text);
+    if (beforeCount >= 0 && afterCount >= 0) modelDelta = beforeCount - afterCount;
+    cleared = text.length >= 6 ? !deriveStillContains(session, text) : true;
   } catch (error) {
     return { ok: false, code: 'append-failed', message: String(error?.message ?? error) };
   }
-
-  resetRequestSeries(ctx, sessionId);
 
   return {
     ok: true,

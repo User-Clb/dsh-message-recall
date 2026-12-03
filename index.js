@@ -261,6 +261,50 @@ function surfaceEvents(ctx, payload) {
   return { ok: true, sessionId, count: picked.length, events: picked };
 }
 
+/**
+ * 只读：某会话里被撤回消息的 messageId 列表。
+ *
+ * 从日志里所有 rewind 标记事件的 sourceEventSeqs 反查对应事件的 messageId。
+ * 用 messageId 而非 seq 对外返回：UUID 全局唯一，跨会话不会碰撞。
+ *
+ * @param ctx - Host 根上下文。
+ * @param payload - `{ sessionId }`。
+ */
+function hiddenIds(ctx, payload) {
+  const sessionId = typeof payload?.sessionId === 'string' ? payload.sessionId : '';
+  if (!sessionId) return { ok: false, code: 'no-session', message: '没有指定会话' };
+
+  const sessions = ctx.get('sessions', false);
+  const session = sessions?.get?.(sessionId);
+  if (!session) return { ok: false, code: 'no-live-session', message: '会话未激活' };
+
+  let events = [];
+  try { events = [...(session.snapshotEvents?.() ?? [])]; } catch { events = []; }
+
+  const bySeq = new Map();
+  for (const event of events) bySeq.set(Number(event?.seq), event);
+
+  const ids = [];
+  const seen = new Set();
+  for (const event of events) {
+    const markerId = event?.data?.id;
+    if (typeof markerId !== 'string' || markerId.indexOf('rewind-') !== 0) continue;
+    const op = event.surfaceOp;
+    if (!op || op === 'append' || op.op !== 'replace') continue;
+    for (const seq of (event.sourceEventSeqs ?? [])) {
+      const source = bySeq.get(Number(seq));
+      const mid = source?.type === 'user/message'
+        ? source?.data?.id
+        : source?.data?.message?.id;
+      if (typeof mid === 'string' && mid && mid.indexOf('rewind-') !== 0 && !seen.has(mid)) {
+        seen.add(mid);
+        ids.push(mid);
+      }
+    }
+  }
+  return { ok: true, sessionId, ids };
+}
+
 async function handleRequest(request, response, ctx) {
   try {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -293,6 +337,10 @@ async function handleRequest(request, response, ctx) {
     }
     if (action === 'probe') {
       sendJson(response, 200, probeSessions(ctx));
+      return;
+    }
+    if (action === 'hidden') {
+      sendJson(response, 200, hiddenIds(ctx, payload));
       return;
     }
     if (action === 'recall') {
