@@ -305,6 +305,43 @@ function hiddenIds(ctx, payload) {
   return { ok: true, sessionId, ids };
 }
 
+/**
+ * 只读：所有活跃会话的待处理（已发送未领取）用户消息。
+ *
+ * 客户端的 sessions 服务没有 list()，拿不到当前会话 id；
+ * 由宿主聚合后一次返回，客户端无需知道会话。
+ *
+ * @param ctx - Host 根上下文。
+ */
+function pendingAll(ctx) {
+  const out = [];
+  try {
+    const sessions = ctx.get('sessions', false);
+    const agents = ctx.get('agents', false);
+    const list = sessions?.list?.() ?? [];
+    for (const session of list) {
+      const id = session?.id ?? session?.header?.id;
+      if (!id) continue;
+      const agent = agents?.get?.(id);
+      const inbox = agent?.inbox;
+      if (!inbox) continue;
+      const pending = [];
+      for (const message of inbox.nextStep ?? []) {
+        if (message?.source?.kind !== 'user') continue;
+        const content = Array.isArray(message?.content) ? message.content : [];
+        const text = content
+          .map((block) => (typeof block?.text === 'string' ? block.text : ''))
+          .join('');
+        pending.push({ id: String(message?.id ?? ''), text });
+      }
+      if (pending.length > 0) out.push({ sessionId: id, pending });
+    }
+  } catch (error) {
+    return { ok: false, code: 'list-failed', message: String(error?.message ?? error) };
+  }
+  return { ok: true, groups: out };
+}
+
 async function handleRequest(request, response, ctx) {
   try {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -341,6 +378,10 @@ async function handleRequest(request, response, ctx) {
     }
     if (action === 'hidden') {
       sendJson(response, 200, hiddenIds(ctx, payload));
+      return;
+    }
+    if (action === 'pending-all') {
+      sendJson(response, 200, pendingAll(ctx));
       return;
     }
     if (action === 'pending') {

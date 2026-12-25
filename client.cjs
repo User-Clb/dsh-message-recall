@@ -288,23 +288,20 @@ window.__ModuleLoader__.load({
        * inbox 顺序一一对应（两者顺序一致），把撤回按钮插进气泡的动作行。
        */
       const pendingState = new Map(); // sessionId -> pending[]（inbox 顺序）
-      const allSessionIds = () => {
-        try {
-          const sessions = ctx?.get?.("sessions", false);
-          return (sessions?.list?.() ?? []).map((s) => s?.id).filter(Boolean);
-        } catch { return []; }
-      };
-      const loadPending = async (sessionId) => {
-        if (!sessionId) return [];
-        const data = await callApi("pending", { sessionId }, 30000).catch(() => null);
-        const list = data?.ok && Array.isArray(data.pending) ? data.pending : [];
-        pendingState.set(sessionId, list);
-        return list;
-      };
+      // 客户端的 sessions 服务没有 list()，拿不到当前会话 id；
+      // 由宿主 /pending-all 一次聚合所有活跃会话的待处理消息。
       const loadAllPending = async () => {
-        const ids = allSessionIds();
-        await Promise.all(ids.map((id) => loadPending(id).catch(() => [])));
-        return ids;
+        const data = await callApi("pending-all", {}, 30000).catch(() => null);
+        if (!data?.ok || !Array.isArray(data.groups)) return [];
+        for (const group of data.groups) {
+          if (!group?.sessionId) continue;
+          pendingState.set(group.sessionId, Array.isArray(group.pending) ? group.pending : []);
+        }
+        // 清掉已经没有待处理消息的会话。
+        for (const sid of Array.from(pendingState.keys())) {
+          if (!data.groups.some((g) => g?.sessionId === sid)) pendingState.delete(sid);
+        }
+        return data.groups;
       };
       const sessionOfMessage = (messageId) => {
         for (const [sid, list] of pendingState) {
@@ -330,7 +327,7 @@ window.__ModuleLoader__.load({
             }
           } catch { /* ignore */ }
           // 撤回后刷新 pending 列表并重新挂载按钮。
-          await loadPending(sessionId);
+          await loadAllPending();
           schedulePendingSync();
         } catch (error) {
           if (button) { button.disabled = false; button.style.opacity = "0.72"; }
@@ -385,29 +382,32 @@ window.__ModuleLoader__.load({
           void loadAllPending().then(() => schedulePendingSync());
           return;
         }
-        // 气泡数与 pending 总数一致时按顺序对应；否则按文本匹配。
-        const total = bySession.reduce((n, g) => n + g.list.length, 0);
-        let cursor = 0;
+        // 优先按文本匹配（消耗式）：跨会话也能对上，且不受气泡/队列顺序影响。
+        // 文本缺失或匹配不上时，才退回顺序对应。
+        const remaining = [];
+        for (const group of bySession) for (const item of group.list) remaining.push({ sid: group.sid, item });
         const ordered = [];
-        if (bubbles.length === total) {
-          for (const group of bySession) for (const item of group.list) ordered.push({ sid: group.sid, item });
-        } else {
-          // 文本匹配（消耗式）：每个 pending 只配一个气泡，避免重复命中。
-          const remaining = [];
-          for (const group of bySession) for (const item of group.list) remaining.push({ sid: group.sid, item });
-          for (const bubble of bubbles) {
-            const text = bubbleTextOf(bubble);
-            let idx = -1;
-            if (text) {
-              idx = remaining.findIndex((r) => r.item.text && text.includes(r.item.text.slice(0, 40)));
-              if (idx < 0) {
-                // 反向：气泡文本被 pending 文本包含（本地回显可能是草稿全文）。
-                idx = remaining.findIndex((r) => r.item.text && r.item.text.includes(text.slice(0, 40)));
-              }
+        const unmatched = [];
+        for (const bubble of bubbles) {
+          const text = bubbleTextOf(bubble);
+          let idx = -1;
+          if (text) {
+            idx = remaining.findIndex((r) => r.item.text && text.includes(r.item.text.slice(0, 40)));
+            if (idx < 0) {
+              // 反向：气泡文本被 pending 文本包含（本地回显可能是草稿全文）。
+              idx = remaining.findIndex((r) => r.item.text && r.item.text.includes(text.slice(0, 40)));
             }
-            if (idx >= 0) ordered.push(remaining.splice(idx, 1)[0]);
-            else ordered.push(undefined);
           }
+          if (idx >= 0) ordered.push(remaining.splice(idx, 1)[0]);
+          else { ordered.push(undefined); unmatched.push(bubble); }
+        }
+        // 没匹配上的气泡：按剩余 pending 的顺序补（仅当数量吻合时）。
+        if (unmatched.length > 0 && remaining.length === unmatched.length) {
+          unmatched.forEach((bubble, i) => {
+            const at = ordered.indexOf(undefined);
+            if (at < 0) return;
+            ordered[at] = remaining[i];
+          });
         }
         bubbles.forEach((bubble, index) => {
           const entry = ordered[index];
