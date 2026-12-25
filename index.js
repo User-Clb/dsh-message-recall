@@ -342,6 +342,12 @@ function pendingAll(ctx) {
   return { ok: true, groups: out };
 }
 
+/** 客户端上报的 DOM 探测结果（供 /probe-dom 读取）。 */
+const domProbe = { updatedAt: 0, pendingBubbles: 0, matched: 0, errors: [], sample: '' };
+
+/** 最近请求日志（诊断用）。 */
+const reqLog = [];
+
 async function handleRequest(request, response, ctx) {
   try {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
@@ -353,6 +359,8 @@ async function handleRequest(request, response, ctx) {
       return;
     }
 
+    reqLog.push({ at: Date.now(), action, method: request.method, url: String(request.url || '') });
+    if (reqLog.length > 30) reqLog.shift();
     const body = await readBody(request);
     const payload = mergePayload(url, body);
 
@@ -378,6 +386,24 @@ async function handleRequest(request, response, ctx) {
     }
     if (action === 'hidden') {
       sendJson(response, 200, hiddenIds(ctx, payload));
+      return;
+    }
+    if (action === 'report-dom') {
+      const body = await readBody(request);
+      domProbe.updatedAt = Date.now();
+      domProbe.pendingBubbles = Number(body?.pendingBubbles ?? 0);
+      domProbe.matched = Number(body?.matched ?? 0);
+      domProbe.errors = Array.isArray(body?.errors) ? body.errors.slice(0, 8).map(String) : [];
+      domProbe.sample = String(body?.sample ?? '').slice(0, 300);
+      sendJson(response, 200, { ok: true });
+      return;
+    }
+    if (action === 'reqlog') {
+      sendJson(response, 200, { ok: true, log: reqLog.slice(-30) });
+      return;
+    }
+    if (action === 'probe-dom') {
+      sendJson(response, 200, { ok: true, dom: domProbe });
       return;
     }
     if (action === 'pending-all') {

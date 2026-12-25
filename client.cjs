@@ -9,6 +9,10 @@ window.__ModuleLoader__.load({
   factory: (require) => {
     const React = require("react");
     const h = React.createElement;
+    // 菜单用 portal 渲染到 body：内核 .actions 行默认 opacity:0（hover 才显现），
+    // 菜单若留在该行内会跟着不可见 —— 表现为「点击撤回没反应」。
+    let createPortal = null;
+    try { createPortal = require("react-dom").createPortal; } catch (e) { /* ignore */ }
 
     const NAME = "dsh-message-recall";
     const ROUTE = "/dsh-message-recall";
@@ -62,7 +66,7 @@ window.__ModuleLoader__.load({
       background: "transparent", color: "inherit", opacity: 0.72, cursor: "pointer", lineHeight: 1,
     };
     const MENU_STYLE = {
-      position: "absolute", bottom: "calc(100% + 6px)", right: "0", minWidth: "205px",
+      position: "fixed", minWidth: "205px", opacity: 1, zIndex: 2147483000,
       padding: "4px", borderRadius: "8px", border: "1px solid var(--dsw-alias-border-l1, rgba(127,127,127,.24))",
       background: "var(--dsw-alias-bg-elevated, #1f1f1f)", boxShadow: "0 6px 20px rgba(0,0,0,.3)",
       zIndex: 60, display: "flex", flexDirection: "column", gap: "2px",
@@ -96,14 +100,48 @@ window.__ModuleLoader__.load({
       const t = labels ?? dict();
       const [busy, setBusy] = React.useState(false);
       const [menu, setMenu] = React.useState(false);
+      const [menuPos, setMenuPos] = React.useState({ left: 0, top: 0 });
       const [notice, setNotice] = React.useState("");
       const wrapRef = React.useRef(null);
+      const btnRef = React.useRef(null);
       React.useEffect(() => {
         if (!menu) return undefined;
-        const close = (e) => { if (wrapRef.current && wrapRef.current.contains(e.target)) return; setMenu(false); };
+        // 菜单用 portal 渲染在 body 上，所以既要点外面关，也要点菜单本身不关。
+        const close = (e) => {
+          if (wrapRef.current && wrapRef.current.contains(e.target)) return;
+          const menuEl = e.target?.closest?.("[data-dsh-recall-menu]");
+          if (menuEl) return;
+          setMenu(false);
+        };
         document.addEventListener("mousedown", close, true);
         return () => document.removeEventListener("mousedown", close, true);
       }, [menu]);
+      React.useLayoutEffect(() => {
+        if (!menu) return;
+        const el = btnRef.current;
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        setMenuPos({ left: Math.max(8, rect.right - 205), top: Math.max(8, rect.top - 96) });
+        // 自检：菜单是否真的可见（已挂到 body、尺寸非零、未被裁剪）。
+        window.setTimeout(() => {
+          const menuEl = document.querySelector("[data-dsh-recall-menu]");
+          const box = menuEl ? menuEl.getBoundingClientRect() : null;
+          const info = {
+            menuFound: !!menuEl,
+            width: box ? Math.round(box.width) : 0,
+            height: box ? Math.round(box.height) : 0,
+            top: box ? Math.round(box.top) : -1,
+            left: box ? Math.round(box.left) : -1,
+            visible: !!menuEl && box.width > 0 && box.height > 0,
+            portal: !!createPortal,
+          };
+          const tip = "菜单" + (info.visible ? "可见" : "不可见") + " " + JSON.stringify(info);
+          if (btnRef.current) btnRef.current.setAttribute("title", tip);
+          console.info("[dsh-message-recall]", tip);
+          void callApi("report-dom", { pendingBubbles: 0, matched: 0, errors: [tip], sample: "menu-selfcheck" }, 8000).catch(() => {});
+        }, 120);
+      }, [menu]);
+
       const run = React.useCallback(async (scope) => {
         if (busy) return;
         setMenu(false); setBusy(true); setNotice("");
@@ -143,14 +181,30 @@ window.__ModuleLoader__.load({
           type: "button", title: busy ? t.busy : t.recall, "aria-label": busy ? t.busy : t.recall,
           "data-dsh-recall-button": "", disabled: busy,
           style: { ...ICON_BTN, opacity: busy ? 0.45 : ICON_BTN.opacity },
-          onClick: (e) => { e.preventDefault(); e.stopPropagation(); if (!busy) setMenu((o) => !o); },
+          ref: btnRef,
+          onClick: (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (busy) return;
+            setMenu((o) => !o);
+          },
           onMouseEnter: (e) => { if (!busy) e.currentTarget.style.opacity = "1"; },
           onMouseLeave: (e) => { if (!busy) e.currentTarget.style.opacity = "0.72"; },
           dangerouslySetInnerHTML: { __html: RECALL_SVG },
         }),
-        menu ? h("div", { role: "menu", style: MENU_STYLE },
-          assistantMode ? item("turn", t.turn) : item("only", t.only),
-          assistantMode ? null : item("from", t.fromWarn)) : null,
+        menu ? (createPortal
+          ? createPortal(
+            h("div", {
+              role: "menu",
+              "data-dsh-recall-menu": "",
+              style: { ...MENU_STYLE, position: "fixed", left: menuPos.left, top: menuPos.top, opacity: 1 },
+            }, assistantMode ? item("turn", t.turn) : item("only", t.only),
+               assistantMode ? null : item("from", t.fromWarn)),
+            document.body,
+          )
+          : h("div", { role: "menu", style: MENU_STYLE },
+              assistantMode ? item("turn", t.turn) : item("only", t.only),
+              assistantMode ? null : item("from", t.fromWarn))) : null,
         notice ? h("span", { style: { fontSize: "11px", marginLeft: "4px", opacity: 0.75 } }, notice) : null,
       );
     }
@@ -370,6 +424,19 @@ window.__ModuleLoader__.load({
           return (clone.textContent || "").replace(/\s+/g, " ").trim();
         } catch { return ""; }
       };
+      // 把探测结果上报给 Host，便于在插件页/端点上核对气泡与匹配情况。
+      const reportDom = () => {
+        try {
+          const bubbles = Array.from(document.querySelectorAll("div[data-pending-steering]"));
+          const buttons = Array.from(document.querySelectorAll("[data-dsh-recall-pending]"));
+          void callApi("report-dom", {
+            pendingBubbles: bubbles.length,
+            matched: buttons.length,
+            errors: (debug.errors || []).slice(0, 8),
+            sample: bubbles.slice(0, 3).map((b) => (b.textContent || "").replace(/\s+/g, " ").trim().slice(0, 60)).join(" || "),
+          }, 8000).catch(() => {});
+        } catch (e) { /* ignore */ }
+      };
       const syncPendingButtons = () => {
         const bubbles = Array.from(document.querySelectorAll("div[data-pending-steering]"));
         if (bubbles.length === 0) return;
@@ -423,6 +490,11 @@ window.__ModuleLoader__.load({
           const btn = buildPendingButton(entry.sid, entry.item.id);
           btn.setAttribute("data-message-id", entry.item.id);
           actionRow.appendChild(btn);
+          if (debug.pending) debug.pending.matched += 1;
+          // 控制台输出诊断，便于核对气泡/匹配数量。
+          if (typeof console !== "undefined") {
+            console.info("[dsh-message-recall] 挂上撤回按钮", entry.sid, entry.item.id, JSON.stringify(String(entry.item.text).slice(0, 30)));
+          }
         });
       };
       let pendingSyncScheduled = false;
@@ -432,66 +504,108 @@ window.__ModuleLoader__.load({
         window.setTimeout(() => {
           pendingSyncScheduled = false;
           try { syncPendingButtons(); } catch (e) { debug.errors.push("pending-sync:" + String(e)); }
+          reportDom();
         }, 60);
       }
+      // 客户端插件可能在 document.body 就绪前就 apply，
+      // 这里等 body 出现再挂观察器，并记录失败原因便于排查。
+      const pendingStateInfo = debug.pending = { observer: false, body: false, syncs: 0, matched: 0, errors: [] };
       ctx.effect(() => {
-        const observer = new MutationObserver(() => { schedulePendingSync(); });
-        try {
-          observer.observe(document.body, { childList: true, subtree: true });
-        } catch { /* ignore */ }
-        // 定期对齐：inbox 变化未必改 DOM 结构。
-        const timer = window.setInterval(() => { schedulePendingSync(); }, 2000);
-        void loadAllPending();
+        let observer = null;
+        let timer = 0;
+        const start = () => {
+          const body = document.body;
+          if (!body) { pendingStateInfo.body = false; return false; }
+          pendingStateInfo.body = true;
+          try {
+            observer = new MutationObserver(() => { schedulePendingSync(); });
+            observer.observe(body, { childList: true, subtree: true });
+            pendingStateInfo.observer = true;
+          } catch (e) {
+            pendingStateInfo.errors.push("observer:" + String(e));
+          }
+          // 定期对齐：inbox 变化未必改 DOM 结构。
+          timer = window.setInterval(() => { schedulePendingSync(); }, 1500);
+          void loadAllPending().then(() => { schedulePendingSync(); });
+          return true;
+        };
+        if (!start()) {
+          const wait = window.setInterval(() => { if (start()) window.clearInterval(wait); }, 300);
+          timer = wait;
+        }
         return () => {
-          try { observer.disconnect(); } catch { /* ignore */ }
+          try { observer?.disconnect(); } catch { /* ignore */ }
           window.clearInterval(timer);
         };
       }, "dsh-message-recall: pending bubbles");
 
-      /* 用户消息撤回按钮 */
-      ctx.slots.inject("conversation.chat.node", () =>
+      /* 用户消息撤回按钮。
+        *
+        * 内核把用户消息渲染成两种 key：
+        *   user    —— 普通用户消息；
+        *   steering —— 在上一轮还在处理中时发送、已被当前回合领取但还没处理完的。
+        * 两者共用同一个渲染器，否则 steering 气泡上没有撤回按钮，点内核图标没反应。
+        */
+      function UserRecallNode(props) {
+const node = props?.node;
+const data = node?.data ?? {};
+const seq = node?.anchorSeq ?? data.seq;
+const messageId = data.messageId ?? data.id ?? node?.id;
+// 被撤回的消息不渲染（重进会话同样生效）。
+const hidden = isHiddenMessage(props.sessionId, messageId);
+const prepared = React.useMemo(() => contentParts(data.content), [data.content]);
+const facts = React.useMemo(() => {
+const base = {};
+if (data.referenceLabels !== undefined) base.sessionLabels = data.referenceLabels;
+if (data.skillNames !== undefined) base.skillNames = data.skillNames;
+return base;
+}, [data.referenceLabels, data.skillNames]);
+// 撤回按钮与菜单放在 actions 行「外面」：内核 .actions 行默认 opacity:0
+// （hover 才显现），留在行内的菜单会一起不可见 —— 点击表现为「没反应」。
+const actions = (text) => h("div", {
+style: { display: "flex", alignItems: "center", gap: "8px", height: "28px", justifyContent: "flex-end", position: "relative" },
+"data-actions-row": "",
+},
+h(CopyButton, { text }),
+// 撤回按钮与菜单放在 .actions 行「外面」：该行在非 hover 时 opacity:0，
+// 行内的菜单会一起不可见 —— 表现为「点击撤回没反应」。
+h("span", {
+style: { position: "absolute", right: "30px", top: "2px", display: "inline-flex", alignItems: "center" },
+"data-dsh-recall-slot": "",
+},
+h(RecallAction, { sessionId: props.sessionId, messageId, seq, onRecall: recall, onReload: reloadSurface, onRecalled: refreshHidden, labels: dict() }),
+),
+);
+if (hidden) return null;
+return h("div", { style: ROW, "data-dsh-recall-row": "" },
+typeof props.renderSlotChain === "function"
+? props.renderSlotChain("conversation.chat.user.before", { source: data.source, kind: node?.kind }, { fallback: null }) : null,
+h("div", { style: STACK, "data-dsh-recall-stack": "" },
+typeof props.renderFactorySlot === "function"
+? props.renderFactorySlot("conversation.chat.user.content", {
+content: { text: prepared.text, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks,
+...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels }) },
+loadImage: props.loadImage, facts, interactive: true,
+}) : null,
+actions(prepared.text),
+),
+);
+}
+
+      const recallSlotChildren = { "conversation.chat.user.before": { kind: "chain", scope: "session" } };
+      const recallSlotInject = (sessionId) => ({ sessionId });
+      ctx.slots.inject("conversation.chat.node", () => {
         ctx.slots.register(
           { name: "conversation.chat.node", key: "user", locale: "message-recall",
-            children: { "conversation.chat.user.before": { kind: "chain", scope: "session" } },
-            inject: (sessionId) => ({ sessionId }) },
-          function UserRecallNode(props) {
-            const node = props?.node;
-            const data = node?.data ?? {};
-            const seq = node?.anchorSeq ?? data.seq;
-            const messageId = data.messageId ?? data.id ?? node?.id;
-            // 被撤回的消息不渲染（重进会话同样生效）。
-            const hidden = isHiddenMessage(props.sessionId, messageId);
-            const prepared = React.useMemo(() => contentParts(data.content), [data.content]);
-            const facts = React.useMemo(() => {
-              const base = {};
-              if (data.referenceLabels !== undefined) base.sessionLabels = data.referenceLabels;
-              if (data.skillNames !== undefined) base.skillNames = data.skillNames;
-              return base;
-            }, [data.referenceLabels, data.skillNames]);
-            const actions = (text) => h("div", {
-              style: { display: "flex", alignItems: "center", gap: "8px", height: "28px", justifyContent: "flex-end" },
-              "data-actions-row": "",
-            },
-              h(CopyButton, { text }),
-              h(RecallAction, { sessionId: props.sessionId, messageId, seq, onRecall: recall, onReload: reloadSurface, onRecalled: refreshHidden, labels: dict() }),
-            );
-            if (hidden) return null;
-            return h("div", { style: ROW, "data-dsh-recall-row": "" },
-              typeof props.renderSlotChain === "function"
-                ? props.renderSlotChain("conversation.chat.user.before", { source: data.source, kind: node?.kind }, { fallback: null }) : null,
-              h("div", { style: STACK, "data-dsh-recall-stack": "" },
-                typeof props.renderFactorySlot === "function"
-                  ? props.renderFactorySlot("conversation.chat.user.content", {
-                      content: { text: prepared.text, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks,
-                        ...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels }) },
-                      loadImage: props.loadImage, facts, interactive: true,
-                    }) : null,
-                actions(prepared.text),
-              ),
-            );
-          },
-        ));
+            children: recallSlotChildren, inject: recallSlotInject },
+          UserRecallNode);
+        ctx.slots.register(
+          { name: "conversation.chat.node", key: "steering", locale: "message-recall",
+            children: recallSlotChildren, inject: recallSlotInject },
+          UserRecallNode);
+      });
       debug.registered.push("node:user");
+      debug.registered.push("node:steering");
 
       ctx.effect(() => {
         const STYLE_ID = "dsh-message-recall-purge-compat";
