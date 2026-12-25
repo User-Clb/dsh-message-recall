@@ -596,4 +596,84 @@ async function status(ctx, payload) {
   };
 }
 
-export const registerRecall = { recall, status, isRecallMarker };
+/**
+ * 只读：某会话「已发送但 agent 尚未领取」的待处理用户消息。
+ *
+ * 这类消息在 UI 上渲染成对话气泡（PendingSteeringBubble，来源是
+ * inbox['next-step'] 中 source.kind==='user' 的项），但尚未被 claim，
+ * 因此日志里还没有对应的 user/message 事件 —— 它只存在于 inbox 队列里。
+ *
+ * @param ctx - Host 根上下文。
+ * @param sessionId - 目标会话。
+ * @returns 待处理消息的 { id, text } 列表（按 inbox 顺序）。
+ */
+function pendingMessages(ctx, sessionId) {
+  const agents = service(ctx, 'agents');
+  const agent = agents?.get?.(sessionId);
+  const inbox = agent?.inbox;
+  if (!inbox) return { ok: false, code: 'no-agent', message: '会话未激活' };
+
+  const out = [];
+  const collect = (list) => {
+    for (const message of list ?? []) {
+      if (message?.source?.kind !== 'user') continue;
+      const content = Array.isArray(message?.content) ? message.content : [];
+      const text = content
+        .map((block) => (typeof block?.text === 'string' ? block.text : ''))
+        .join('');
+      out.push({ id: String(message?.id ?? ''), text });
+    }
+  };
+  // next-step 是「已发送、等下一 step 边界领取」；next-turn 是排队等待新回合。
+  collect(inbox.nextStep);
+  return { ok: true, sessionId, pending: out };
+}
+
+/**
+ * 撤销一条「已发送但尚未被 agent 领取」的消息。
+ *
+ * 用官方 Inbox.remove()：它会落一条 agent/inbox/spliced 事件，
+ * 持久化且客户端据此移除气泡，无需手写事件或改动内部状态。
+ *
+ * @param ctx - Host 根上下文。
+ * @param sessionId - 目标会话。
+ * @param messageId - 待撤回消息的 id。
+ */
+async function recallPending(ctx, sessionId, messageId) {
+  const agents = service(ctx, 'agents');
+  const agent = agents?.get?.(sessionId);
+  const inbox = agent?.inbox;
+  if (!inbox) return { ok: false, code: 'no-agent', message: '会话未激活' };
+  if (typeof messageId !== 'string' || messageId === '') {
+    return { ok: false, code: 'no-target', message: '没有指定要撤回的消息' };
+  }
+  // 官方路径：走 sessionController.updateQueue，它内部调用 inbox.remove()，
+  // 并额外回收该提示词的上传附件（直接调 inbox.remove 不会做这一步）。
+  const controller = service(ctx, 'sessionController');
+  if (controller && typeof controller.updateQueue === 'function') {
+    try {
+      const result = await controller.updateQueue({
+        sessionId, itemId: messageId, action: { kind: 'remove' },
+      });
+      if (result && result.ok === false) {
+        return { ok: false, code: result.code ?? 'remove-failed', message: result.message ?? '撤回失败' };
+      }
+      return { ok: true, sessionId, messageId, removed: true };
+    } catch (error) {
+      return { ok: false, code: 'remove-failed', message: String(error?.message ?? error) };
+    }
+  }
+  // 兜底：直接用 Inbox.remove（会落规范的 canceled splice）。
+  let removed = false;
+  try {
+    removed = inbox.remove(messageId) === true;
+  } catch (error) {
+    return { ok: false, code: 'remove-failed', message: String(error?.message ?? error) };
+  }
+  if (!removed) {
+    return { ok: false, code: 'not-pending', message: '该消息已被处理或不存在' };
+  }
+  return { ok: true, sessionId, messageId, removed: true };
+}
+
+export const registerRecall = { recall, status, isRecallMarker, pendingMessages, recallPending };

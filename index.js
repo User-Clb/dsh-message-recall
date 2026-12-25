@@ -343,6 +343,14 @@ async function handleRequest(request, response, ctx) {
       sendJson(response, 200, hiddenIds(ctx, payload));
       return;
     }
+    if (action === 'pending') {
+      sendJson(response, 200, registerRecall.pendingMessages(ctx, payload?.sessionId));
+      return;
+    }
+    if (action === 'recall-pending') {
+      sendJson(response, 200, registerRecall.recallPending(ctx, payload?.sessionId, payload?.messageId));
+      return;
+    }
     if (action === 'recall') {
       sendJson(response, 200, await registerRecall.recall(ctx, payload));
       return;

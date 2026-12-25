@@ -277,6 +277,165 @@ window.__ModuleLoader__.load({
       patchAssistant();
       ctx.inject(["uiConversation"], () => { patchAssistant(); });
 
+      /* ---- 已发送但尚未被 agent 领取的消息（pending 气泡）也可撤回 ----
+       *
+       * 这类消息还没被 claim，session 日志里没有 user/message 事件，
+       * 只存在于 agent 的 inbox 队列；UI 上由内核 PendingSteeringBubble
+       * 渲染成对话气泡（div[data-pending-steering]），不是 conversation node，
+       * 因此覆盖 conversation.chat.node 的渲染器管不到它。
+       *
+       * 这里用 DOM 方式挂按钮：按气泡的文档顺序与 Host /pending 返回的
+       * inbox 顺序一一对应（两者顺序一致），把撤回按钮插进气泡的动作行。
+       */
+      const pendingState = new Map(); // sessionId -> pending[]（inbox 顺序）
+      const allSessionIds = () => {
+        try {
+          const sessions = ctx?.get?.("sessions", false);
+          return (sessions?.list?.() ?? []).map((s) => s?.id).filter(Boolean);
+        } catch { return []; }
+      };
+      const loadPending = async (sessionId) => {
+        if (!sessionId) return [];
+        const data = await callApi("pending", { sessionId }, 30000).catch(() => null);
+        const list = data?.ok && Array.isArray(data.pending) ? data.pending : [];
+        pendingState.set(sessionId, list);
+        return list;
+      };
+      const loadAllPending = async () => {
+        const ids = allSessionIds();
+        await Promise.all(ids.map((id) => loadPending(id).catch(() => [])));
+        return ids;
+      };
+      const sessionOfMessage = (messageId) => {
+        for (const [sid, list] of pendingState) {
+          if (list.some((item) => item.id === messageId)) return sid;
+        }
+        return undefined;
+      };
+      const recallPendingMessage = async (sessionId, messageId, button) => {
+        if (!sessionId || !messageId) return;
+        if (button) { button.disabled = true; button.style.opacity = "0.45"; }
+        try {
+          const result = await callApi("recall-pending", { sessionId, messageId }, 30000);
+          if (!result?.ok) throw new Error(result?.message ?? t_failed());
+          // 主动移除该气泡（inbox 更新后内核也会移除，这里先给出即时反馈）。
+          try {
+            const bubbles = Array.from(document.querySelectorAll("div[data-pending-steering]"));
+            for (const bubble of bubbles) {
+              const btn = bubble.querySelector("[" + PENDING_BTN_ATTR + "]");
+              if (btn && btn.getAttribute("data-message-id") === messageId) {
+                bubble.style.display = "none";
+                break;
+              }
+            }
+          } catch { /* ignore */ }
+          // 撤回后刷新 pending 列表并重新挂载按钮。
+          await loadPending(sessionId);
+          schedulePendingSync();
+        } catch (error) {
+          if (button) { button.disabled = false; button.style.opacity = "0.72"; }
+          console.warn("[dsh-message-recall] 撤回待处理消息失败:", error);
+        }
+      };
+      function t_failed() {
+        try { return dict().failed; } catch { return "撤回失败"; }
+      }
+      const PENDING_BTN_ATTR = "data-dsh-recall-pending";
+      const buildPendingButton = (sessionId, messageId) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.setAttribute(PENDING_BTN_ATTR, "");
+        btn.setAttribute("aria-label", dict().recall);
+        btn.title = dict().recall;
+        btn.style.cssText = [
+          "display:inline-flex", "align-items:center", "justify-content:center",
+          "width:24px", "height:24px", "padding:0", "border:0", "border-radius:6px",
+          "background:transparent", "color:inherit", "opacity:0.72", "cursor:pointer",
+          "line-height:1", "margin-left:4px",
+        ].join(";");
+        btn.innerHTML = RECALL_SVG;
+        btn.addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void recallPendingMessage(sessionId, messageId, btn);
+        });
+        return btn;
+      };
+      const bubbleTextOf = (bubble) => {
+        try {
+          // 气泡文本在内容节点里；动作行（复制按钮）在末尾，排除它。
+          const clone = bubble.cloneNode(true);
+          return (clone.textContent || "").trim();
+        } catch { return ""; }
+      };
+      const syncPendingButtons = () => {
+        const bubbles = Array.from(document.querySelectorAll("div[data-pending-steering]"));
+        if (bubbles.length === 0) return;
+        // 汇总所有会话的待处理消息，按 session 分组。
+        const bySession = [];
+        for (const [sid, list] of pendingState) {
+          if (list.length > 0) bySession.push({ sid, list });
+        }
+        if (bySession.length === 0) {
+          void loadAllPending().then(() => schedulePendingSync());
+          return;
+        }
+        // 气泡数与 pending 总数一致时按顺序对应；否则按文本匹配。
+        const total = bySession.reduce((n, g) => n + g.list.length, 0);
+        let cursor = 0;
+        const ordered = [];
+        if (bubbles.length === total) {
+          for (const group of bySession) for (const item of group.list) ordered.push({ sid: group.sid, item });
+        } else {
+          // 文本匹配：把气泡文本和 pending 文本对应起来。
+          const remaining = [];
+          for (const group of bySession) for (const item of group.list) remaining.push({ sid: group.sid, item });
+          for (const bubble of bubbles) {
+            const text = bubbleTextOf(bubble);
+            const idx = remaining.findIndex((r) => r.item.text && text.includes(r.item.text.slice(0, 40)));
+            if (idx >= 0) ordered.push(remaining.splice(idx, 1)[0]);
+            else ordered.push(undefined);
+          }
+        }
+        bubbles.forEach((bubble, index) => {
+          const entry = ordered[index];
+          if (!entry || !entry.item || !entry.item.id) return;
+          const existing = bubble.querySelector("[" + PENDING_BTN_ATTR + "]");
+          if (existing) {
+            if (existing.getAttribute("data-message-id") === entry.item.id) return;
+            existing.remove();
+          }
+          // 动作行是气泡最后一个 div 子元素（内核 UserStyleBubble 结构）。
+          const actionRow = bubble.lastElementChild;
+          if (!actionRow || actionRow.tagName !== "DIV") return;
+          const btn = buildPendingButton(entry.sid, entry.item.id);
+          btn.setAttribute("data-message-id", entry.item.id);
+          actionRow.appendChild(btn);
+        });
+      };
+      let pendingSyncScheduled = false;
+      function schedulePendingSync() {
+        if (pendingSyncScheduled) return;
+        pendingSyncScheduled = true;
+        window.setTimeout(() => {
+          pendingSyncScheduled = false;
+          try { syncPendingButtons(); } catch (e) { debug.errors.push("pending-sync:" + String(e)); }
+        }, 60);
+      }
+      ctx.effect(() => {
+        const observer = new MutationObserver(() => { schedulePendingSync(); });
+        try {
+          observer.observe(document.body, { childList: true, subtree: true });
+        } catch { /* ignore */ }
+        // 定期对齐：inbox 变化未必改 DOM 结构。
+        const timer = window.setInterval(() => { schedulePendingSync(); }, 2000);
+        void loadAllPending();
+        return () => {
+          try { observer.disconnect(); } catch { /* ignore */ }
+          window.clearInterval(timer);
+        };
+      }, "dsh-message-recall: pending bubbles");
+
       /* 用户消息撤回按钮 */
       ctx.slots.inject("conversation.chat.node", () =>
         ctx.slots.register(
@@ -287,7 +446,7 @@ window.__ModuleLoader__.load({
             const node = props?.node;
             const data = node?.data ?? {};
             const seq = node?.anchorSeq ?? data.seq;
-            const messageId = data.id ?? node?.id;
+            const messageId = data.messageId ?? data.id ?? node?.id;
             // 被撤回的消息不渲染（重进会话同样生效）。
             const hidden = isHiddenMessage(props.sessionId, messageId);
             const prepared = React.useMemo(() => contentParts(data.content), [data.content]);
