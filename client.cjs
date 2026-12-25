@@ -365,7 +365,12 @@ window.__ModuleLoader__.load({
         try {
           // 气泡文本在内容节点里；动作行（复制按钮）在末尾，排除它。
           const clone = bubble.cloneNode(true);
-          return (clone.textContent || "").trim();
+          // 去掉最后一个动作行（复制/撤回按钮所在），只留消息正文。
+          const actionRow = clone.lastElementChild;
+          if (actionRow && actionRow.tagName === "DIV" && actionRow.querySelector("button") !== null) {
+            actionRow.remove();
+          }
+          return (clone.textContent || "").replace(/\s+/g, " ").trim();
         } catch { return ""; }
       };
       const syncPendingButtons = () => {
@@ -387,12 +392,19 @@ window.__ModuleLoader__.load({
         if (bubbles.length === total) {
           for (const group of bySession) for (const item of group.list) ordered.push({ sid: group.sid, item });
         } else {
-          // 文本匹配：把气泡文本和 pending 文本对应起来。
+          // 文本匹配（消耗式）：每个 pending 只配一个气泡，避免重复命中。
           const remaining = [];
           for (const group of bySession) for (const item of group.list) remaining.push({ sid: group.sid, item });
           for (const bubble of bubbles) {
             const text = bubbleTextOf(bubble);
-            const idx = remaining.findIndex((r) => r.item.text && text.includes(r.item.text.slice(0, 40)));
+            let idx = -1;
+            if (text) {
+              idx = remaining.findIndex((r) => r.item.text && text.includes(r.item.text.slice(0, 40)));
+              if (idx < 0) {
+                // 反向：气泡文本被 pending 文本包含（本地回显可能是草稿全文）。
+                idx = remaining.findIndex((r) => r.item.text && r.item.text.includes(text.slice(0, 40)));
+              }
+            }
             if (idx >= 0) ordered.push(remaining.splice(idx, 1)[0]);
             else ordered.push(undefined);
           }
