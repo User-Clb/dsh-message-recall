@@ -552,7 +552,12 @@ const data = node?.data ?? {};
 const seq = node?.anchorSeq ?? data.seq;
 const messageId = data.messageId ?? data.id ?? node?.id;
 // 被撤回的消息不渲染（重进会话同样生效）。
-const hidden = isHiddenMessage(props.sessionId, messageId);
+// steering 是当前回合刚发送的实时消息，不可能已撤回；它的撤回由
+// reloadSurface 即时移除，不查 hidden 缓存 —— 否则一旦缓存误判，
+// 刚发的消息会被吞掉。
+const isSteering = data.kind === "steering";
+const hidden = isSteering ? false : isHiddenMessage(props.sessionId, messageId);
+if (hidden && typeof console !== "undefined") console.warn("[dsh-message-recall] 隐藏消息", props.sessionId, messageId, data.kind);
 const prepared = React.useMemo(() => contentParts(data.content), [data.content]);
 const facts = React.useMemo(() => {
 const base = {};
