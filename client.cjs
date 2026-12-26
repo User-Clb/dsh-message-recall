@@ -547,65 +547,63 @@ window.__ModuleLoader__.load({
         * 两者共用同一个渲染器，否则 steering 气泡上没有撤回按钮，点内核图标没反应。
         */
       function UserRecallNode(props) {
-const node = props?.node;
-const data = node?.data ?? {};
-const seq = node?.anchorSeq ?? data.seq;
-const messageId = data.messageId ?? data.id ?? node?.id;
-// 被撤回的消息不渲染（重进会话同样生效）。
-// steering 是当前回合刚发送的实时消息，不可能已撤回；它的撤回由
-// reloadSurface 即时移除，不查 hidden 缓存 —— 否则一旦缓存误判，
-// 刚发的消息会被吞掉。
-const isSteering = data.kind === "steering";
-const hidden = isSteering ? false : isHiddenMessage(props.sessionId, messageId);
-if (hidden && typeof console !== "undefined") console.warn("[dsh-message-recall] 隐藏消息", props.sessionId, messageId, data.kind);
-const prepared = React.useMemo(() => contentParts(data.content), [data.content]);
-const facts = React.useMemo(() => {
-const base = {};
-if (data.referenceLabels !== undefined) base.sessionLabels = data.referenceLabels;
-if (data.skillNames !== undefined) base.skillNames = data.skillNames;
-return base;
-}, [data.referenceLabels, data.skillNames]);
-// 撤回按钮与菜单放在 actions 行「外面」：内核 .actions 行默认 opacity:0
-// （hover 才显现），留在行内的菜单会一起不可见 —— 点击表现为「没反应」。
-const actions = (text) => h("div", {
-style: { display: "flex", alignItems: "center", gap: "8px", height: "28px", justifyContent: "flex-end", position: "relative" },
-"data-actions-row": "",
-},
-h(CopyButton, { text }),
-// 撤回按钮与菜单放在 .actions 行「外面」：该行在非 hover 时 opacity:0，
-// 行内的菜单会一起不可见 —— 表现为「点击撤回没反应」。
-h("span", {
-style: { position: "absolute", right: "30px", top: "2px", display: "inline-flex", alignItems: "center" },
-"data-dsh-recall-slot": "",
-},
-h(RecallAction, { sessionId: props.sessionId, messageId, seq, onRecall: recall, onReload: reloadSurface, onRecalled: refreshHidden, labels: dict() }),
-),
-);
-if (hidden) return null;
-return h("div", { style: ROW, "data-dsh-recall-row": "" },
-typeof props.renderSlotChain === "function"
-? props.renderSlotChain("conversation.chat.user.before", { source: data.source, kind: node?.kind }, { fallback: null }) : null,
-h("div", { style: STACK, "data-dsh-recall-stack": "" },
-typeof props.renderFactorySlot === "function"
-? props.renderFactorySlot("conversation.chat.user.content", {
-content: { text: prepared.text, attachments: prepared.attachments, extraBlocks: prepared.extraBlocks,
-...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels }) },
-loadImage: props.loadImage, facts, interactive: true,
-}) : null,
-actions(prepared.text),
-),
-);
-}
+        const node = props?.node;
+        const data = node?.data ?? {};
+        const seq = node?.anchorSeq ?? data.seq;
+        const messageId = data.messageId ?? data.id ?? node?.id;
+        // 渲染器不隐藏消息：撤回后由 reloadSurface 从 Host 干净 surface 拉事件移除。
+        // 不靠隐藏缓存判断，避免缓存误判导致「所有发送的消息被吞」。
+        try {
+          const prepared = contentParts(data.content);
+          const facts = {};
+          if (data.referenceLabels !== undefined) facts.sessionLabels = data.referenceLabels;
+          if (data.skillNames !== undefined) facts.skillNames = data.skillNames;
+          const actions = (text) => h("div", {
+            style: { display: "flex", alignItems: "center", gap: "8px", height: "28px", justifyContent: "flex-end", position: "relative" },
+            "data-actions-row": "",
+          },
+            h(CopyButton, { text }),
+            h("span", {
+              style: { position: "absolute", right: "30px", top: "2px", display: "inline-flex", alignItems: "center" },
+              "data-dsh-recall-slot": "",
+            },
+              h(RecallAction, { sessionId: props.sessionId, messageId, seq, onRecall: recall, onReload: reloadSurface, onRecalled: refreshHidden, labels: dict() }),
+            ),
+          );
+          return h("div", { style: ROW, "data-dsh-recall-row": "" },
+            typeof props.renderSlotChain === "function"
+              ? props.renderSlotChain("conversation.chat.user.before", { source: data.source, kind: node?.kind }, { fallback: null })
+              : null,
+            h("div", { style: STACK, "data-dsh-recall-stack": "" },
+              typeof props.renderFactorySlot === "function"
+                ? props.renderFactorySlot("conversation.chat.user.content", {
+                    content: {
+                      text: prepared.text,
+                      attachments: prepared.attachments,
+                      extraBlocks: prepared.extraBlocks,
+                      ...(data.referenceLabels === undefined ? {} : { referenceLabels: data.referenceLabels }),
+                    },
+                    loadImage: props.loadImage, facts, interactive: true,
+                  })
+                : null,
+              actions(prepared.text),
+            ),
+          );
+        } catch (e) {
+          // 渲染失败时兜底显示文本，绝不让消息被吞掉。
+          if (typeof console !== "undefined") console.error("[dsh-message-recall] 渲染失败", e);
+          const text = contentParts(data.content) ? contentParts(data.content).text : "";
+          return h("div", { style: ROW, "data-dsh-recall-row": "" },
+            h("div", { style: { padding: "8px 12px", maxWidth: "70%", textAlign: "right" } }, text),
+          );
+        }
+      }
 
       const recallSlotChildren = { "conversation.chat.user.before": { kind: "chain", scope: "session" } };
       const recallSlotInject = (sessionId) => ({ sessionId });
       ctx.slots.inject("conversation.chat.node", () => {
         ctx.slots.register(
           { name: "conversation.chat.node", key: "user", locale: "message-recall",
-            children: recallSlotChildren, inject: recallSlotInject },
-          UserRecallNode);
-        ctx.slots.register(
-          { name: "conversation.chat.node", key: "steering", locale: "message-recall",
             children: recallSlotChildren, inject: recallSlotInject },
           UserRecallNode);
       });
