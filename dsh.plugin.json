@@ -1,7 +1,7 @@
 {
   "name": "dsh-message-recall",
-  "description": "Message recall for DeepSeek Harness: a recall button on every user message and assistant reply bubble. Supports \"only this one\", \"this and everything after\", and \"the whole assistant reply turn\". The recalled content is really removed from the conversation and the model context, so it stays gone after re-entering the session. Messages that were sent but not yet processed by the agent can be recalled too.",
-  "version": "0.5.0",
+  "description": "Message recall for DeepSeek Harness (high compatibility with the current kernel): uses official user-actions / assistant-actions slots instead of overriding core renderers. Recalls really remove messages from the conversation and model context, stay gone after re-entering the session, and cover sent-but-not-yet-processed pending bubbles.",
+  "version": "0.6.0",
   "entry": {
     "name": "dsh-message-recall",
     "inject": [
