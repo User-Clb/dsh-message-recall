@@ -1,3 +1,6 @@
+import fs from "fs";
+import os from "os";
+import path from "path";
 /**
  * dsh-message-recall 核心逻辑（Host 侧）。
  *
@@ -639,6 +642,19 @@ function pendingMessages(ctx, sessionId) {
  * @param sessionId - 目标会话。
  * @param messageId - 待撤回消息的 id。
  */
+/**
+ * 落盘诊断日志：recall-pending 的成功/失败，便于排查「点击无反应」。
+ * 路径：~/.dsh/dsh-message-recall-pending.log
+ */
+function pendingLog(message) {
+  try {
+    const dir = path.join(os.homedir(), '.dsh');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(path.join(dir, 'dsh-message-recall-pending.log'),
+      new Date().toISOString() + ' ' + message + '\n', 'utf8');
+  } catch { /* ignore */ }
+}
+
 async function recallPending(ctx, sessionId, messageId) {
   const agents = service(ctx, 'agents');
   const agent = agents?.get?.(sessionId);
@@ -658,9 +674,12 @@ async function recallPending(ctx, sessionId, messageId) {
       if (result && result.ok === false) {
         return { ok: false, code: result.code ?? 'remove-failed', message: result.message ?? '撤回失败' };
       }
+      pendingLog("OK recall-pending session=" + sessionId + " message=" + messageId);
       return { ok: true, sessionId, messageId, removed: true };
     } catch (error) {
-      return { ok: false, code: 'remove-failed', message: String(error?.message ?? error) };
+      const msg = String(error?.message ?? error);
+      pendingLog("ERR recall-pending session=" + sessionId + " message=" + messageId + " : " + msg);
+      return { ok: false, code: 'remove-failed', message: msg };
     }
   }
   // 兜底：直接用 Inbox.remove（会落规范的 canceled splice）。
