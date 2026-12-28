@@ -1,6 +1,6 @@
 {
   "name": "dsh-message-recall",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "DeepSeek Harness 消息撤回插件（新内核高兼容）：不覆盖内核渲染器，使用官方 user-actions / assistant-actions 槽位为每条用户消息与助手回复提供撤回按钮；撤回真实移除会话与模型上下文，支持重进不显示；已发送未处理的待处理气泡也可撤回。",
   "keywords": [
     "dsh",

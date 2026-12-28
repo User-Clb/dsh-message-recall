@@ -301,6 +301,72 @@ function matchByText(events, text) {
   return undefined;
 }
 
+
+/**
+ * 内核 @deepseek-ai/dsh-compaction/tool-pairing 的 eventDelta：
+ * assistant/message 里的每个 tool-call 记 +1，每个 tool/result 记 -1，
+ * 其余表面节点 0。累计一旦为负，内核就判定表面损坏：
+ *   "tool-pairing balance: tool/result at surface seq N has no matching tool-call (corrupt surface)"
+ * 并在下一次模型切换压缩时抛 MODEL_SWITCH_COMPACTION_FAILED，
+ * 上游也会以「对话里的工具调用记录对不上，内容已损坏」返回 400。
+ */
+function toolPairingDelta(event) {
+  if (!event) return 0;
+  if (event.type === 'assistant/message') {
+    const content = event.data?.message?.content;
+    return Array.isArray(content) ? content.filter((block) => block?.type === 'tool-call').length : 0;
+  }
+  if (event.type === 'tool/result') return -1;
+  return 0;
+}
+
+/**
+ * 把撤回区间向右扩展到刚好补齐 tool-call / tool/result 配对，
+ * 使 [shadowStart, lastIndex] 移除后剩余表面在所有切点都保持平衡。
+ *
+ * 例：表面 [assistant/message(1 tool-call), tool/result]，
+ * 只撤 assistant/message 会让 tool/result 变成孤儿；扩展到覆盖两者。
+ *
+ * @returns { lastIndex, extended } 或 { error: 'unbalanced-history' }
+ *   （若缺口要跨过后续人类用户消息才能补齐，说明历史本就损坏，宁可拒绝）。
+ */
+function balanceShadowEnd(nodes, eventAt, shadowStart, lastIndex) {
+  // 起点之前必须本就平衡，否则是既有损坏，不能靠扩大本次区间掩盖。
+  let prefix = 0;
+  for (let i = 0; i < shadowStart; i += 1) {
+    prefix += toolPairingDelta(eventAt(nodes[i]));
+    if (prefix < 0) return { error: 'unbalanced-history' };
+  }
+
+  let end = lastIndex;
+  for (let guard = 0; guard <= nodes.length; guard += 1) {
+    let open = prefix;
+    let culprit = -1;
+    for (let i = shadowStart; i < nodes.length; i += 1) {
+      if (i <= end) continue;
+      open += toolPairingDelta(eventAt(nodes[i]));
+      if (open < 0) {
+        culprit = i;
+        break;
+      }
+    }
+    if (culprit < 0) return { lastIndex: end, extended: end > lastIndex };
+    if (culprit <= end) return { error: 'unbalanced-history' };
+    // 只为补齐配对而扩展，不越过后续人类用户消息吞掉别的轮次。
+    for (let i = end + 1; i <= culprit; i += 1) {
+      const ev = eventAt(nodes[i]);
+      if (ev?.type === 'user/message'
+        && ev?.data?.source?.kind === 'user'
+        && !isRecallMarker(ev)
+        && userTextOf(ev) !== '') {
+        return { error: 'unbalanced-history' };
+      }
+    }
+    end = culprit;
+  }
+  return { error: 'unbalanced-history' };
+}
+
 /**
  * 撤回消息（真删除：从会话表面与模型上下文里一起移除）。
  *
@@ -473,8 +539,8 @@ async function recall(ctx, payload) {
 
   const shadowed = nodes.slice(shadowStart, lastIndex + 1);
 
-  const startSeq = shadowed[0];
-  const endSeq = shadowed[shadowed.length - 1];
+  let startSeq = shadowed[0];
+  let endSeq = shadowed[shadowed.length - 1];
   if (!Number.isSafeInteger(startSeq) || !Number.isSafeInteger(endSeq)) {
     return { ok: false, code: 'bad-range', message: '撤回区间无效' };
   }
@@ -495,6 +561,22 @@ async function recall(ctx, payload) {
     };
   }
 
+  // tool-pairing 平衡：撤回带 tool-call 的 assistant/message 时，必须连带遮蔽
+  // 它对应的 tool/result 表面节点，否则留下孤儿 result，下一次模型切换压缩会
+  // 抛 tool-pairing balance / MODEL_SWITCH_COMPACTION_FAILED，上游也会拒收历史。
+  // 这一步只补齐配对所需的最小右边界，不改变用户指定的语义起点。
+  const balanced = balanceShadowEnd(nodes, eventAt, shadowStart, lastIndex);
+  if (balanced.error) {
+    return {
+      ok: false,
+      code: balanced.error,
+      message: '该段历史的工具调用记录已不完整，撤回会破坏会话配对，已取消以免进一步损坏',
+    };
+  }
+  const finalShadowed = nodes.slice(shadowStart, balanced.lastIndex + 1);
+  startSeq = finalShadowed[0];
+  endSeq = finalShadowed[finalShadowed.length - 1];
+
   const text = isHumanUserEvent(candidate) ? userTextOf(candidate) : '';
 
   let cleared = false;
@@ -512,7 +594,7 @@ async function recall(ctx, payload) {
 
     // 收集被遮蔽消息的 messageId（全局唯一），供客户端按 id 隐藏气泡。
     const recalledIds = [];
-    for (const seq of shadowed) {
+    for (const seq of finalShadowed) {
       const ev = eventAt(seq);
       const mid = ev?.type === 'user/message'
         ? ev?.data?.id
@@ -523,18 +605,18 @@ async function recall(ctx, payload) {
     session.append(
       'user/message',
       {
-        id: `${RECALL_PREFIX}${Date.now().toString(36)}-${shadowed.length}`,
+        id: `${RECALL_PREFIX}${Date.now().toString(36)}-${finalShadowed.length}`,
         role: 'user',
         source: { kind: 'user' },
         content: [],
         recalledIds,
       },
-      { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: shadowed },
+      { surfaceOp: { op: 'replace', startSeq, endSeq }, sourceEventSeqs: finalShadowed },
     );
 
     // 复核：这些 seq 必须真的离开表面视图。
     const left = new Set(surfaceNodes(session));
-    if (shadowed.some((seq) => left.has(seq))) {
+    if (finalShadowed.some((seq) => left.has(seq))) {
       return { ok: false, code: 'not-cleared', message: '撤回未生效，请重试' };
     }
 
@@ -553,7 +635,7 @@ async function recall(ctx, payload) {
     scope,
     startSeq,
     endSeq,
-    recalledCount: shadowed.length,
+    recalledCount: finalShadowed.length,
     modelDelta,
     stopped,
     cleared,
