@@ -1,7 +1,7 @@
 {
   "name": "dsh-message-recall",
   "description": "Message recall for DeepSeek Harness (high compatibility with the current kernel): uses official user-actions / assistant-actions slots instead of overriding core renderers. Recalls really remove messages from the conversation and model context, stay gone after re-entering the session, and cover sent-but-not-yet-processed pending bubbles.",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "entry": {
     "name": "dsh-message-recall",
     "inject": [
